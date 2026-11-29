@@ -22,6 +22,7 @@ import com.yucareux.tellus.platform.TellusRuntimePlatform;
 import com.yucareux.tellus.world.data.osm.OvertureReleasePin;
 import com.yucareux.tellus.world.edge.MapEdgeBorders;
 import com.yucareux.tellus.world.edge.MapEdgeTeleports;
+import com.yucareux.tellus.world.realtime.TellusLocalTime;
 import com.yucareux.tellus.world.realtime.TellusRealtimeManager;
 import com.yucareux.tellus.world.realtime.TellusRealtimeState;
 import com.yucareux.tellus.world.realtime.WeatherTemperaturePolicy;
@@ -199,6 +200,15 @@ public class TellusCommon {
                                        context -> setMapEdgeTeleportOverride(
                                           (CommandSourceStack)context.getSource(), BoolArgumentType.getBool(context, "enabled")
                                        )
+                                    )
+                              )
+                        )
+                        .then(
+                           Commands.literal("local_time")
+                              .then(
+                                 Commands.argument("enabled", Objects.requireNonNull(BoolArgumentType.bool(), "enabledArgument"))
+                                    .executes(
+                                       context -> setLocalTime((CommandSourceStack)context.getSource(), BoolArgumentType.getBool(context, "enabled"))
                                     )
                               )
                         )
@@ -401,7 +411,7 @@ public class TellusCommon {
             .append(Component.literal(locationText).withStyle(ChatFormatting.AQUA)),
          false
       );
-      String gameTime = Objects.requireNonNull(formatGameTime(level), "gameTime");
+      String gameTime = Objects.requireNonNull(formatGameTime(level, pos), "gameTime");
       source.sendSuccess(
          () -> Component.translatable("tellus.command.weather.game_time")
             .withStyle(ChatFormatting.GRAY)
@@ -473,6 +483,33 @@ public class TellusCommon {
          );
          return 1;
       }
+   }
+
+   // Saved with the world, unlike the overrides above, so it lasts across restarts.
+   private static int setLocalTime(CommandSourceStack source, boolean enabled) {
+      EarthChunkGenerator earthGenerator = resolveEarthGenerator(source);
+      if (earthGenerator == null) {
+         source.sendFailure(Component.translatable("tellus.command.config.weather_world_only"));
+         return 0;
+      }
+
+      if (!TellusLocalTime.SUPPORTED) {
+         source.sendFailure(Component.translatable("tellus.command.config.local_time_unsupported", MinecraftRelease.VERSION));
+         return 0;
+      }
+
+      if (!REALTIME_MANAGER.serverOptions(source.getServer()).setLocalTime(enabled)) {
+         source.sendFailure(Component.translatable("tellus.command.config.local_time_not_saved"));
+      }
+
+      boolean realtimeTime = REALTIME_MANAGER.isRealtimeTimeEnabled(earthGenerator.settings());
+      source.sendSuccess(
+         () -> Component.translatable(
+            enabled && realtimeTime ? "tellus.command.config.local_time_set_realtime" : "tellus.command.config.local_time_set", booleanLabel(enabled)
+         ),
+         true
+      );
+      return 1;
    }
 
    private static int setRealtimeWeatherOverride(CommandSourceStack source, boolean enabled) {
@@ -705,8 +742,13 @@ public class TellusCommon {
       return String.format(Locale.ROOT, "%02d:%02d", hour, minute);
    }
 
-   private static String formatGameTime(ServerLevel level) {
+   // The time the player sees: with local time on, the shared clock shifted by their longitude.
+   private static String formatGameTime(ServerLevel level, BlockPos pos) {
       long timeOfDay = TellusMinecraftCompat.dayTime(level);
+      if (TellusLocalTime.isActive(level)) {
+         timeOfDay = TellusLocalTime.localTicks(timeOfDay, TellusLocalTime.offsetTicksAt(pos.getX() + 0.5));
+      }
+
       int totalMinutes = (int)Math.floor(timeOfDay * 60.0 / 1000.0);
       int hour = (totalMinutes / 60 + 6) % 24;
       int minute = totalMinutes % 60;

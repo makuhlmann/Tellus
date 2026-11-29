@@ -44,4 +44,8 @@ final class RealtimeVersionCompat {
    static void setWeatherCycle(ServerLevel level, MinecraftServer server, boolean value) {
       level.getGameRules().getRule(GameRules.RULE_WEATHER_CYCLE).set(value, server);
    }
+
+   // Local time by longitude needs Minecraft 26.3 (TellusLocalTime.SUPPORTED); nothing to resend here.
+   static void resyncTime(net.minecraft.server.level.ServerPlayer player) {
+   }
 }

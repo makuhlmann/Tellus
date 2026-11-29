@@ -4,6 +4,7 @@ import java.util.Optional;
 import net.minecraft.core.Holder;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.clock.WorldClock;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.saveddata.WeatherData;
@@ -52,6 +53,14 @@ final class RealtimeVersionCompat {
 
    static void setWeatherCycle(ServerLevel level, MinecraftServer server, boolean value) {
       level.getGameRules().set(GameRules.ADVANCE_WEATHER, value, server);
+   }
+
+   // A full clock update for one player; on its way out it gets the player's local time.
+   static void resyncTime(ServerPlayer player) {
+      MinecraftServer server = player.level().getServer();
+      if (server != null) {
+         player.connection.send(server.clockManager().createFullSyncPacket());
+      }
    }
 
    private static Optional<Holder<WorldClock>> defaultClock(ServerLevel level) {

@@ -89,6 +89,8 @@ public final class TellusRealtimeManager {
    private final Map<UUID, TellusRealtimeManager.SentWeather> sentWeather = new HashMap<>();
    private long lastTemperatureTick;
    private long lastTemperatureWarningMs;
+   private TellusServerOptions serverOptions;
+   private MinecraftServer serverOptionsOwner;
    private final AtomicBoolean pendingInitialSnowPass = new AtomicBoolean(false);
    private final LongArrayFIFOQueue snowQueue = new LongArrayFIFOQueue();
    private final LongOpenHashSet snowQueued = new LongOpenHashSet();
@@ -145,6 +147,11 @@ public final class TellusRealtimeManager {
       }
 
       this.clearOverrides();
+      synchronized (this) {
+         this.serverOptions = null;
+         this.serverOptionsOwner = null;
+      }
+
       ExecutorService exec = this.executor;
       this.executor = null;
       if (exec != null) {
@@ -214,6 +221,36 @@ public final class TellusRealtimeManager {
       return this.lastWeatherSnapshot;
    }
 
+   // The options saved with this server's world, read once per server.
+   public synchronized TellusServerOptions serverOptions(MinecraftServer server) {
+      if (this.serverOptions == null || this.serverOptionsOwner != server) {
+         this.serverOptions = TellusServerOptions.load(server);
+         this.serverOptionsOwner = server;
+      }
+
+      return this.serverOptions;
+   }
+
+   // Local time by longitude runs on Minecraft's own day; Real-Time Time sets the clock itself and wins.
+   private void tickLocalTime(MinecraftServer server, ServerLevel level, EarthGeneratorSettings settings, boolean realtimeTime) {
+      if (TellusLocalTime.SUPPORTED && !realtimeTime && this.serverOptions(server).localTime()) {
+         TellusLocalTime.activate(level, settings.worldScale());
+         TellusLocalTime.resyncMovedPlayers(server);
+      } else {
+         this.stopLocalTime(server);
+      }
+   }
+
+   // Back to the shared time, sent to everyone at once so nobody keeps their local sky until the next sync.
+   private void stopLocalTime(MinecraftServer server) {
+      if (TellusLocalTime.activeLevel() != null) {
+         TellusLocalTime.deactivate();
+         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            RealtimeVersionCompat.resyncTime(player);
+         }
+      }
+   }
+
    public void onPlayerJoin(MinecraftServer server, ServerPlayer player) {
       this.sendWeatherPayload(player, true);
    }
@@ -258,6 +295,7 @@ public final class TellusRealtimeManager {
 
       // The temperature that picks snow or rain is needed with or without real-time weather, around every player.
       this.tickTemperatures(server, level, earthGenerator, now);
+      this.tickLocalTime(server, level, settings, enableTime);
 
       TellusRealtimeManager.GridAnchor anchor = TellusRealtimeManager.GridAnchor.resolve(server, computeGridSpacing(settings.worldScale()));
       if (anchor != null) {
@@ -1073,6 +1111,7 @@ public final class TellusRealtimeManager {
    private void clearRealtimeState(MinecraftServer server, ServerLevel level, boolean notifyPlayers) {
       boolean weatherWasActive = this.hasWeatherStateForClients();
       this.restoreRules(level, server);
+      this.stopLocalTime(server);
       this.resetRuntimeState();
       if (notifyPlayers && weatherWasActive) {
          this.sendWeatherPayloads(server);
@@ -1099,6 +1138,7 @@ public final class TellusRealtimeManager {
       this.temperaturePoints.clear();
       this.sentWeather.clear();
       this.lastTemperatureTick = 0L;
+      TellusLocalTime.deactivate();
       TellusRealtimeState.resetServer();
    }
 
