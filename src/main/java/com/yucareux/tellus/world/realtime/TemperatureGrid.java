@@ -6,7 +6,9 @@ import net.minecraft.util.Mth;
 public final class TemperatureGrid {
    public static final int GRID_SIZE = 3;
    public static final int GRID_POINTS = 9;
-   private static final long MAX_AGE_MS = 1200000L;
+   // The server drops a point's value three hours after fetching it and sends each player a fresh grid whenever a
+   // value changes, so a grid this old means the server stopped sending.
+   public static final long MAX_AGE_MS = TemperaturePointStore.STALE_MS + 10L * 60L * 1000L;
    private final int centerX;
    private final int centerZ;
    private final int spacingBlocks;

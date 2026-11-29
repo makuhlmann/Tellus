@@ -9,6 +9,8 @@ import com.yucareux.tellus.world.data.source.OpenMeteoClient;
 import com.yucareux.tellus.worldgen.EarthChunkGenerator;
 import com.yucareux.tellus.worldgen.EarthGeneratorSettings;
 import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -20,6 +22,9 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -58,6 +63,11 @@ public final class TellusRealtimeManager {
    private static final int GRID_RADIUS = 1;
    private static final int GRID_SIZE = 3;
    private static final int GRID_POINTS = 9;
+   private static final long TEMPERATURE_TICK_INTERVAL = 20L;
+   private static final int TEMPERATURE_BATCH = 9;
+   private static final int MIN_TEMPERATURE_RADIUS_BLOCKS = 32;
+   private static final int MAX_TEMPERATURE_RADIUS_BLOCKS = 512;
+   private static final long TEMPERATURE_WARNING_INTERVAL_MS = 600000L;
    private static final boolean NTP_ENABLED = Boolean.getBoolean("tellus.realtime.ntp");
    private static final long NTP_REFRESH_MS = 43200000L;
    private static final int NTP_TIMEOUT_MS = 2000;
@@ -73,6 +83,12 @@ public final class TellusRealtimeManager {
    private final Set<UUID> reportRequestsInFlight = ConcurrentHashMap.newKeySet();
    private final Map<UUID, Long> lastReportRequestMs = new ConcurrentHashMap<>();
    private final AtomicBoolean requestInFlight = new AtomicBoolean(false);
+   private final AtomicBoolean temperatureRequestInFlight = new AtomicBoolean(false);
+   private final TemperaturePointStore temperaturePoints = new TemperaturePointStore();
+   // What each player was last sent, so a player only gets a new update when theirs changed. Server thread only.
+   private final Map<UUID, TellusRealtimeManager.SentWeather> sentWeather = new HashMap<>();
+   private long lastTemperatureTick;
+   private long lastTemperatureWarningMs;
    private final AtomicBoolean pendingInitialSnowPass = new AtomicBoolean(false);
    private final LongArrayFIFOQueue snowQueue = new LongArrayFIFOQueue();
    private final LongOpenHashSet snowQueued = new LongOpenHashSet();
@@ -141,6 +157,7 @@ public final class TellusRealtimeManager {
       }
 
       this.requestInFlight.set(false);
+      this.temperatureRequestInFlight.set(false);
       this.ntpRequestInFlight.set(false);
       this.reportRequestsInFlight.clear();
       this.lastReportRequestMs.clear();
@@ -198,7 +215,7 @@ public final class TellusRealtimeManager {
    }
 
    public void onPlayerJoin(MinecraftServer server, ServerPlayer player) {
-      TellusPlatform.sendWeatherPayload(player, this.currentWeatherPayload());
+      this.sendWeatherPayload(player, true);
    }
 
    public void onServerTick(MinecraftServer server) {
@@ -217,6 +234,10 @@ public final class TellusRealtimeManager {
          this.lastSnowQueueTick = 0L;
       }
 
+      if (tickCount < this.lastTemperatureTick) {
+         this.lastTemperatureTick = 0L;
+      }
+
       if (!(level.getChunkSource().getGenerator() instanceof EarthChunkGenerator earthGenerator)) {
          this.clearRealtimeState(server, level, true);
          return;
@@ -225,35 +246,27 @@ public final class TellusRealtimeManager {
       EarthGeneratorSettings settings = earthGenerator.settings();
       boolean enableTime = this.isRealtimeTimeEnabled(settings);
       boolean enableWeather = this.isRealtimeWeatherEnabled(settings);
+      long now = System.currentTimeMillis();
 
       if (!enableWeather) {
          boolean weatherWasActive = this.hasRealtimeWeatherState();
          TellusRealtimeState.clearRealtimeWeather();
          if (weatherWasActive) {
-            this.sendWeatherPayload(server, false, TellusRealtimeState.PrecipitationMode.CLEAR, false, SnowGrid.empty());
+            this.sendWeatherPayloads(server);
          }
       }
+
+      // The temperature that picks snow or rain is needed with or without real-time weather, around every player.
+      this.tickTemperatures(server, level, earthGenerator, now);
 
       TellusRealtimeManager.GridAnchor anchor = TellusRealtimeManager.GridAnchor.resolve(server, computeGridSpacing(settings.worldScale()));
       if (anchor != null) {
          BlockPos samplePos = new BlockPos(anchor.centerX(), 0, anchor.centerZ());
          boolean movedAnchor = this.lastAnchor == null || !this.lastAnchor.equals(anchor);
          boolean movedTimeZoneAnchor = this.lastTimeZoneAnchor == null || !this.lastTimeZoneAnchor.equals(anchor);
-         if (movedAnchor) {
-            boolean notifyPlayers = !TellusRealtimeState.temperatureGrid().isEmpty() || enableWeather && this.hasRealtimeWeatherState();
-            TellusRealtimeState.clearTemperature();
-            if (enableWeather) {
-               TellusRealtimeState.clearRealtimeWeather();
-            }
-            if (notifyPlayers) {
-               this.sendWeatherPayload(
-                  server,
-                  TellusRealtimeState.isWeatherEnabled(),
-                  TellusRealtimeState.precipitationMode(),
-                  TellusRealtimeState.isHistoricalSnowEnabled(),
-                  TellusRealtimeState.snowGrid()
-               );
-            }
+         if (movedAnchor && enableWeather && this.hasRealtimeWeatherState()) {
+            TellusRealtimeState.clearRealtimeWeather();
+            this.sendWeatherPayloads(server);
          }
 
          if (enableTime) {
@@ -267,7 +280,6 @@ public final class TellusRealtimeManager {
             this.timeZoneId = null;
          }
 
-         long now = System.currentTimeMillis();
          if (enableWeather) {
             this.applyWeatherRules(level, server);
             this.applyRealtimeWeather(level);
@@ -275,12 +287,14 @@ public final class TellusRealtimeManager {
             this.restoreWeatherRules(level, server);
          }
 
-         boolean weatherPending = !TellusRealtimeState.hasRealWorldTemperature(samplePos)
-            || enableWeather && !TellusRealtimeState.isWeatherEnabled();
+         // Real-time weather and time still follow one place for the whole server: the middle of the players.
+         boolean weatherPending = enableWeather && !TellusRealtimeState.isWeatherEnabled();
          boolean retryReady = !anchor.equals(this.lastWeatherAttemptAnchor)
             || this.lastWeatherAttemptMs == 0L
             || now - this.lastWeatherAttemptMs >= WEATHER_RETRY_MS;
-         boolean shouldUpdateWeather = retryReady && (weatherPending || movedAnchor || now - this.lastWeatherUpdateMs >= WEATHER_REFRESH_MS);
+         boolean shouldUpdateWeather = enableWeather
+            && retryReady
+            && (weatherPending || movedAnchor || now - this.lastWeatherUpdateMs >= WEATHER_REFRESH_MS);
          boolean shouldUpdateTimeZone = enableTime && (movedTimeZoneAnchor || now - this.lastTimeZoneUpdateMs >= TIMEZONE_REFRESH_MS);
          if (shouldUpdateWeather || retryReady && shouldUpdateTimeZone) {
             this.requestUpdate(server, earthGenerator, anchor, enableWeather, false, enableTime, now);
@@ -294,6 +308,114 @@ public final class TellusRealtimeManager {
       } else {
          TellusRealtimeState.updateWeatherState(false, TellusRealtimeState.PrecipitationMode.CLEAR, false, SnowGrid.empty());
       }
+   }
+
+   // Once a second: marks the grid points around each Overworld player, forgets the ones nobody is near, fetches
+   // the ones that are due and sends each player whose 3x3 changed their new one.
+   private void tickTemperatures(MinecraftServer server, ServerLevel level, EarthChunkGenerator generator, long now) {
+      long tick = server.getTickCount();
+      if (this.lastTemperatureTick != 0L && tick - this.lastTemperatureTick < TEMPERATURE_TICK_INTERVAL) {
+         return;
+      }
+
+      this.lastTemperatureTick = tick;
+      this.temperaturePoints.useSpacing(computeGridSpacing(generator.settings().worldScale()));
+      int radius = Mth.clamp(
+         server.getPlayerList().getSimulationDistance() * 16 + 16, MIN_TEMPERATURE_RADIUS_BLOCKS, MAX_TEMPERATURE_RADIUS_BLOCKS
+      );
+      for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+         if (player.level() == level) {
+            BlockPos pos = player.blockPosition();
+            this.temperaturePoints.want(pos.getX(), pos.getZ(), radius, now);
+         }
+      }
+
+      this.temperaturePoints.expire(now);
+      this.publishTemperatures();
+      this.requestTemperatures(server, generator, now);
+      this.sendChangedWeatherPayloads(server);
+   }
+
+   private void publishTemperatures() {
+      TemperatureField field = this.temperaturePoints.publish();
+      if (field != null) {
+         TellusRealtimeState.updateServerTemperatures(field);
+      }
+   }
+
+   private void requestTemperatures(MinecraftServer server, EarthChunkGenerator generator, long now) {
+      if (!this.temperatureRequestInFlight.compareAndSet(false, true)) {
+         return;
+      }
+
+      LongList due = this.temperaturePoints.takeDue(now, TEMPERATURE_BATCH);
+      int spacing = this.temperaturePoints.spacingBlocks();
+      if (due.isEmpty()) {
+         this.temperatureRequestInFlight.set(false);
+         return;
+      }
+
+      ExecutorService exec = this.ensureExecutor();
+      try {
+         if (exec == null) {
+            throw new RejectedExecutionException("No real-time executor");
+         }
+
+         exec.execute(() -> {
+            LongArrayList fetched = new LongArrayList();
+            List<TemperatureField.Point> data = new ArrayList<>();
+            Exception failure = null;
+            try {
+               for (int i = 0; i < due.size(); i++) {
+                  long key = due.getLong(i);
+                  double lat = Mth.clamp(generator.latitudeFromBlock((double)TemperatureField.gridZ(key) * spacing), -85.05112878, 85.05112878);
+                  double lon = Mth.clamp(generator.longitudeFromBlock((double)TemperatureField.gridX(key) * spacing), -180.0, 180.0);
+                  OpenMeteoClient.WeatherPointData point = this.client.fetch(lat, lon);
+                  fetched.add(key);
+                  data.add(new TemperatureField.Point(point.temperatureC(), point.recentMeanTemperatureC(), System.currentTimeMillis()));
+               }
+            } catch (Exception error) {
+               // One failure is usually all of them (offline, or HTTP 429): the rest wait for the retry too.
+               failure = error;
+            } finally {
+               Exception reported = failure;
+               server.execute(() -> this.applyTemperatures(server, spacing, due, fetched, data, reported));
+               this.temperatureRequestInFlight.set(false);
+            }
+         });
+      } catch (RejectedExecutionException error) {
+         for (int i = 0; i < due.size(); i++) {
+            this.temperaturePoints.fail(due.getLong(i), spacing);
+         }
+
+         this.temperatureRequestInFlight.set(false);
+         Tellus.LOGGER.debug("Realtime temperature executor rejected task (server stopping or restarting).", error);
+      }
+   }
+
+   private void applyTemperatures(
+      MinecraftServer server, int spacing, LongList requested, LongList fetched, List<TemperatureField.Point> data, Exception failure
+   ) {
+      for (int i = 0; i < fetched.size(); i++) {
+         this.temperaturePoints.complete(fetched.getLong(i), spacing, data.get(i));
+      }
+
+      for (int i = fetched.size(); i < requested.size(); i++) {
+         this.temperaturePoints.fail(requested.getLong(i), spacing);
+      }
+
+      if (failure != null) {
+         long now = System.currentTimeMillis();
+         if (now - this.lastTemperatureWarningMs >= TEMPERATURE_WARNING_INTERVAL_MS) {
+            this.lastTemperatureWarningMs = now;
+            Tellus.LOGGER.warn("Failed to fetch real-world temperatures: {}", failure.getMessage());
+         }
+
+         Tellus.LOGGER.debug("Real-world temperature fetch failure", failure);
+      }
+
+      this.publishTemperatures();
+      this.sendChangedWeatherPayloads(server);
    }
 
    public TellusRealtimeManager.WeatherReportRequestResult requestWeatherReport(
@@ -719,20 +841,9 @@ public final class TellusRealtimeManager {
             grid = new SnowGrid(anchor.centerX(), anchor.centerZ(), anchor.spacingBlocks(), snowIndex);
          }
 
-         float[] temperatures = new float[GRID_POINTS];
-         float[] recentMeanTemperatures = new float[GRID_POINTS];
-         for (int i = 0; i < temperatures.length && i < points.length; i++) {
-            temperatures[i] = points[i].temperatureC();
-            recentMeanTemperatures[i] = points[i].recentMeanTemperatureC();
-         }
-         TemperatureGrid temperatureGrid = new TemperatureGrid(
-            anchor.centerX(), anchor.centerZ(), anchor.spacingBlocks(), temperatures, now
-         );
-         TellusRealtimeState.updateWeatherState(includeWeather, mode, includeSnow, grid, temperatureGrid);
-         TellusRealtimeState.updateRecentTemperature(
-            new TemperatureGrid(anchor.centerX(), anchor.centerZ(), anchor.spacingBlocks(), recentMeanTemperatures, now)
-         );
-         this.sendWeatherPayload(server, includeWeather, mode, includeSnow, grid);
+         this.offerAnchorTemperatures(anchor, points, now);
+         TellusRealtimeState.updateWeatherState(includeWeather, mode, includeSnow, grid);
+         this.sendWeatherPayloads(server);
          if (includeSnow && this.pendingInitialSnowPass.getAndSet(false)) {
             ServerLevel level = server.getLevel(Level.OVERWORLD);
             if (level == null) {
@@ -750,62 +861,105 @@ public final class TellusRealtimeManager {
       }
    }
 
-   private void sendWeatherPayload(
-      MinecraftServer server, boolean weatherEnabled, TellusRealtimeState.PrecipitationMode mode, boolean historicalSnow, SnowGrid grid
-   ) {
-      TellusWeatherPayload payload = createWeatherPayload(weatherEnabled, mode, historicalSnow, grid);
+   // With every player near each other the anchor's 3x3 is made of the same grid points the temperatures use,
+   // so its fetch counts for them too instead of asking Open-Meteo twice.
+   private void offerAnchorTemperatures(TellusRealtimeManager.GridAnchor anchor, OpenMeteoClient.WeatherPointData[] points, long now) {
+      int spacing = this.temperaturePoints.spacingBlocks();
+      if (spacing <= 0 || anchor.spacingBlocks() != spacing || Math.floorMod(anchor.centerX(), spacing) != 0 || Math.floorMod(anchor.centerZ(), spacing) != 0) {
+         return;
+      }
 
-      for (ServerPlayer rawPlayer : server.getPlayerList().getPlayers()) {
-         ServerPlayer player = Objects.requireNonNull(rawPlayer, "player");
-         TellusPlatform.sendWeatherPayload(player, payload);
+      int centerGridX = Math.floorDiv(anchor.centerX(), spacing);
+      int centerGridZ = Math.floorDiv(anchor.centerZ(), spacing);
+      for (int i = 0; i < GRID_POINTS && i < points.length; i++) {
+         long key = TemperatureField.key(centerGridX + i % GRID_SIZE - GRID_RADIUS, centerGridZ + i / GRID_SIZE - GRID_RADIUS);
+         this.temperaturePoints.complete(key, spacing, new TemperatureField.Point(points[i].temperatureC(), points[i].recentMeanTemperatureC(), now));
+      }
+
+      this.publishTemperatures();
+   }
+
+   // Sends every player their update, changed or not: after real-time weather changed for everyone.
+   private void sendWeatherPayloads(MinecraftServer server) {
+      for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+         this.sendWeatherPayload(Objects.requireNonNull(player, "player"), true);
       }
    }
 
-   private TellusWeatherPayload currentWeatherPayload() {
-      return createWeatherPayload(
-         TellusRealtimeState.isWeatherEnabled(),
-         TellusRealtimeState.precipitationMode(),
-         TellusRealtimeState.isHistoricalSnowEnabled(),
-         TellusRealtimeState.snowGrid()
-      );
+   private void sendChangedWeatherPayloads(MinecraftServer server) {
+      List<ServerPlayer> players = server.getPlayerList().getPlayers();
+      Set<UUID> online = new HashSet<>();
+      for (ServerPlayer player : players) {
+         online.add(player.getUUID());
+         this.sendWeatherPayload(Objects.requireNonNull(player, "player"), false);
+      }
+
+      this.sentWeather.keySet().retainAll(online);
    }
 
-   private static TellusWeatherPayload createWeatherPayload(
-      boolean weatherEnabled, TellusRealtimeState.PrecipitationMode mode, boolean historicalSnow, SnowGrid grid
-   ) {
-      TemperatureGrid temperatureGrid = TellusRealtimeState.temperatureGrid();
-      int centerX = temperatureGrid.isEmpty() ? grid.centerX() : temperatureGrid.centerX();
-      int centerZ = temperatureGrid.isEmpty() ? grid.centerZ() : temperatureGrid.centerZ();
-      int spacingBlocks = temperatureGrid.isEmpty() ? grid.spacingBlocks() : temperatureGrid.spacingBlocks();
-      return new TellusWeatherPayload(
-         weatherEnabled,
-         mode,
-         historicalSnow,
-         centerX,
-         centerZ,
-         spacingBlocks,
-         temperatureGrid.isEmpty() ? 1200001L : Math.max(0L, System.currentTimeMillis() - temperatureGrid.updatedAtMs()),
-         temperatureGrid.samples(),
-         grid.isEmpty() ? new float[GRID_POINTS] : gridSample(grid)
-      );
+   private void sendWeatherPayload(ServerPlayer player, boolean always) {
+      TellusRealtimeManager.SentWeather weather = this.weatherFor(player);
+      TellusRealtimeManager.SentWeather previous = this.sentWeather.get(player.getUUID());
+      if (always || previous == null || !previous.sameAs(weather)) {
+         this.sentWeather.put(player.getUUID(), weather);
+         TellusPlatform.sendWeatherPayload(player, weather.payload());
+      }
    }
 
-   private static float[] gridSample(SnowGrid grid) {
+   // The player's update: the shared real-time weather, and the temperatures of the 3x3 grid points around the
+   // point nearest them, which reach at least half a spacing past the player in every direction. Players outside
+   // the Tellus Overworld get no temperatures.
+   private TellusRealtimeManager.SentWeather weatherFor(ServerPlayer player) {
+      boolean weatherEnabled = TellusRealtimeState.isWeatherEnabled();
+      TellusRealtimeState.PrecipitationMode mode = TellusRealtimeState.precipitationMode();
+      boolean historicalSnow = TellusRealtimeState.isHistoricalSnowEnabled();
+      SnowGrid snowGrid = TellusRealtimeState.snowGrid();
+      TemperatureField field = TellusRealtimeState.serverTemperatures();
+      int spacing = this.temperaturePoints.spacingBlocks();
+      float[] temperatures = new float[GRID_POINTS];
+      Arrays.fill(temperatures, Float.NaN);
+      if (spacing <= 0 || player.level().dimension() != Level.OVERWORLD) {
+         float[] snowIndex = new float[GRID_POINTS];
+         for (int i = 0; i < GRID_POINTS && !snowGrid.isEmpty(); i++) {
+            snowIndex[i] = snowGrid.sample(
+               snowGrid.centerX() + (i % GRID_SIZE - GRID_RADIUS) * snowGrid.spacingBlocks(),
+               snowGrid.centerZ() + (i / GRID_SIZE - GRID_RADIUS) * snowGrid.spacingBlocks()
+            );
+         }
+
+         TellusWeatherPayload payload = new TellusWeatherPayload(
+            weatherEnabled, mode, historicalSnow, snowGrid.centerX(), snowGrid.centerZ(), snowGrid.spacingBlocks(),
+            TemperatureGrid.MAX_AGE_MS + 1L, temperatures, snowIndex
+         );
+         return new TellusRealtimeManager.SentWeather(payload, 0L);
+      }
+
+      BlockPos pos = player.blockPosition();
+      int centerGridX = Math.floorDiv(pos.getX() + spacing / 2, spacing);
+      int centerGridZ = Math.floorDiv(pos.getZ() + spacing / 2, spacing);
+      int centerX = (int)Mth.clamp((long)centerGridX * spacing, Integer.MIN_VALUE, Integer.MAX_VALUE);
+      int centerZ = (int)Mth.clamp((long)centerGridZ * spacing, Integer.MIN_VALUE, Integer.MAX_VALUE);
       float[] snowIndex = new float[GRID_POINTS];
-
+      long oldestUpdateMs = Long.MAX_VALUE;
       for (int i = 0; i < GRID_POINTS; i++) {
-         snowIndex[i] = grid.isEmpty() ? 0.0F : gridSampleAtIndex(grid, i);
+         int dx = i % GRID_SIZE - GRID_RADIUS;
+         int dz = i / GRID_SIZE - GRID_RADIUS;
+         TemperatureField.Point point = field.spacingBlocks() == spacing ? field.point(centerGridX + dx, centerGridZ + dz) : null;
+         if (point != null) {
+            temperatures[i] = point.temperatureC();
+            oldestUpdateMs = Math.min(oldestUpdateMs, point.updatedAtMs());
+         }
+
+         if (!snowGrid.isEmpty()) {
+            snowIndex[i] = snowGrid.sample(centerX + dx * spacing, centerZ + dz * spacing);
+         }
       }
 
-      return snowIndex;
-   }
-
-   private static float gridSampleAtIndex(SnowGrid grid, int index) {
-      int gx = index % GRID_SIZE;
-      int gz = index / GRID_SIZE;
-      int x = grid.centerX() + (gx - GRID_RADIUS) * grid.spacingBlocks();
-      int z = grid.centerZ() + (gz - GRID_RADIUS) * grid.spacingBlocks();
-      return grid.sample(x, z);
+      long ageMs = oldestUpdateMs == Long.MAX_VALUE ? TemperatureGrid.MAX_AGE_MS + 1L : Math.max(0L, System.currentTimeMillis() - oldestUpdateMs);
+      TellusWeatherPayload payload = new TellusWeatherPayload(
+         weatherEnabled, mode, historicalSnow, centerX, centerZ, spacing, ageMs, temperatures, snowIndex
+      );
+      return new TellusRealtimeManager.SentWeather(payload, oldestUpdateMs == Long.MAX_VALUE ? 0L : oldestUpdateMs);
    }
 
    private static TellusRealtimeState.PrecipitationMode resolvePrecipitation(OpenMeteoClient.WeatherPointData data) {
@@ -921,7 +1075,7 @@ public final class TellusRealtimeManager {
       this.restoreRules(level, server);
       this.resetRuntimeState();
       if (notifyPlayers && weatherWasActive) {
-         this.sendWeatherPayload(server, false, TellusRealtimeState.PrecipitationMode.CLEAR, false, SnowGrid.empty());
+         this.sendWeatherPayloads(server);
       }
    }
 
@@ -942,11 +1096,14 @@ public final class TellusRealtimeManager {
       this.timeZone = null;
       this.timeZoneId = null;
       this.clearSnowQueue();
-      TellusRealtimeState.reset();
+      this.temperaturePoints.clear();
+      this.sentWeather.clear();
+      this.lastTemperatureTick = 0L;
+      TellusRealtimeState.resetServer();
    }
 
    private boolean hasWeatherStateForClients() {
-      return this.hasRealtimeWeatherState() || !TellusRealtimeState.temperatureGrid().isEmpty();
+      return this.hasRealtimeWeatherState() || !TellusRealtimeState.serverTemperatures().isEmpty();
    }
 
    private boolean hasRealtimeWeatherState() {
@@ -1000,6 +1157,25 @@ public final class TellusRealtimeManager {
          long spacingMultiplier = Math.max(1L, (required + baseSpacingBlocks - 1L) / baseSpacingBlocks);
          int spacingBlocks = (int)Math.min(60000000L, spacingMultiplier * baseSpacingBlocks);
          return new TellusRealtimeManager.GridAnchor(centerX, centerZ, spacingBlocks);
+      }
+   }
+
+   // A player's update and the age of its oldest temperature. The age always moves, so updates count as changed
+   // only when their contents differ or a point was fetched again; the client then never sees its grid age out
+   // while the server's values are fresh.
+   private record SentWeather(TellusWeatherPayload payload, long oldestUpdateMs) {
+      private boolean sameAs(TellusRealtimeManager.SentWeather other) {
+         TellusWeatherPayload a = this.payload;
+         TellusWeatherPayload b = other.payload;
+         return this.oldestUpdateMs == other.oldestUpdateMs
+            && a.weatherEnabled() == b.weatherEnabled()
+            && a.precipitationMode() == b.precipitationMode()
+            && a.historicalSnowEnabled() == b.historicalSnowEnabled()
+            && a.centerX() == b.centerX()
+            && a.centerZ() == b.centerZ()
+            && a.spacingBlocks() == b.spacingBlocks()
+            && Arrays.equals(a.temperatureC(), b.temperatureC())
+            && Arrays.equals(a.snowIndex(), b.snowIndex());
       }
    }
 

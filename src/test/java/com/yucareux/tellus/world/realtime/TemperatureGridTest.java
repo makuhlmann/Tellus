@@ -39,7 +39,7 @@ class TemperatureGridTest {
          0,
          100,
          new float[]{0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F, 8.0F},
-         System.currentTimeMillis() - 1200001L
+         System.currentTimeMillis() - TemperatureGrid.MAX_AGE_MS - 1L
       );
 
       assertTrue(Float.isNaN(grid.sample(0, 0)));
